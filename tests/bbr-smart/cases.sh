@@ -38,6 +38,7 @@ restore() {
     restore_file /etc/modules.d/bbr modulesd
     restore_file /etc/init.d/sysctl initsysctl
     restore_file /etc/sysctl.d/11-nf-conntrack.conf nfct
+    restore_file /etc/sysctl.d/99-bbr-smart.conf bbrsmartconf
     if [ -f "$scratch/modules-d.missing" ]; then
         rmdir /etc/modules.d 2>/dev/null || true
     fi
@@ -56,6 +57,7 @@ snapshot_file /etc/modules-load.d/bbr.conf modulesload
 snapshot_file /etc/modules.d/bbr modulesd
 snapshot_file /etc/init.d/sysctl initsysctl
 snapshot_file /etc/sysctl.d/11-nf-conntrack.conf nfct
+snapshot_file /etc/sysctl.d/99-bbr-smart.conf bbrsmartconf
 if [ ! -d /etc/modules.d ]; then
     : > "$scratch/modules-d.missing"
 fi
@@ -260,7 +262,7 @@ EOF
     if grep -q 'tcp_tw_reuse' "$scratch/writes"; then exit 1; fi
     grep -q 'ok argc=2 net.ipv4.tcp_timestamps=1' "$scratch/writes"
     grep -q '^tcp_bbr$' /etc/modules.d/bbr
-    if grep -q 'sch_fq' /etc/modules.d/bbr; then exit 1; fi
+    if grep -qx 'sch_fq' /etc/modules.d/bbr; then exit 1; fi
     [ ! -f /etc/modules-load.d/bbr.conf ]
     grep -q invoked "$scratch/init.log"
 )
@@ -284,7 +286,7 @@ echo 'PASS: OpenWrt falls back to fq_codel, skips missing keys, ignores stock sy
     grep -q '配置完成' "$scratch/keep.log"
     grep -q '^net.core.default_qdisc=pfifo_fast$' /etc/sysctl.conf
     grep -q '^tcp_bbr$' /etc/modules.d/bbr
-    if grep -q 'sch_fq' /etc/modules.d/bbr; then exit 1; fi
+    if grep -qx 'sch_fq' /etc/modules.d/bbr; then exit 1; fi
     [ ! -f /etc/modules-load.d/bbr.conf ]
 )
 echo 'PASS: unusable fq and fq_codel keep the current qdisc'

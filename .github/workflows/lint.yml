@@ -1,0 +1,42 @@
+name: Static lint & syntax
+
+on:
+  pull_request:
+    paths: ['*.sh', 'tests/**', '.github/workflows/lint.yml']
+  push:
+    branches: [main]
+    paths: ['*.sh', 'tests/**', '.github/workflows/lint.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Syntax & ShellCheck (all scripts)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check shell syntax (bash / dash / sh)
+        run: |
+          for f in *.sh tests/*/*.sh; do
+            echo "Checking syntax: $f"
+            bash -n "$f"
+            if head -n 1 "$f" | grep -q '/bin/sh'; then
+              sh -n "$f"
+              dash -n "$f"
+            fi
+          done
+      - name: Run ShellCheck (--severity=warning)
+        run: |
+          shellcheck --severity=warning *.sh tests/*/*.sh
+      - name: Check Python test syntax
+        run: |
+          python3 -m py_compile tests/*/*.py

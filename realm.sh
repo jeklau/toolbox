@@ -94,6 +94,16 @@ RULE_PROTOCOL=""
 RULE_NO_TCP=""
 RULE_USE_UDP=""
 
+ACTIVE_TMP_DIR=""
+
+cleanup_active_tmp() {
+    if [[ -n "${ACTIVE_TMP_DIR:-}" && -d "${ACTIVE_TMP_DIR}" ]]; then
+        rm -rf -- "${ACTIVE_TMP_DIR}"
+    fi
+    ACTIVE_TMP_DIR=""
+}
+trap cleanup_active_tmp EXIT INT TERM
+
 
 # ============================================================
 # 日志
@@ -205,11 +215,11 @@ get_init_label() {
 
 
 install_alpine_dependencies() {
-    local apk_packages=()
+    local apk_packages=""
     local need_ca=0
 
     if ! command_exists curl; then
-        apk_packages+=("curl")
+        apk_packages="${apk_packages:+${apk_packages} }curl"
         need_ca=1
     fi
 
@@ -218,24 +228,25 @@ install_alpine_dependencies() {
     fi
 
     if ((need_ca == 1)); then
-        apk_packages+=("ca-certificates")
+        apk_packages="${apk_packages:+${apk_packages} }ca-certificates"
     fi
 
     if ! command_exists tar; then
-        apk_packages+=("tar")
+        apk_packages="${apk_packages:+${apk_packages} }tar"
     fi
 
     if ! detect_init_system; then
-        apk_packages+=("openrc")
+        apk_packages="${apk_packages:+${apk_packages} }openrc"
     fi
 
-    if ((${#apk_packages[@]} == 0)); then
+    if [[ -z "${apk_packages}" ]]; then
         return 0
     fi
 
-    log_info "检测到 Alpine Linux，正在自动安装缺少的依赖：${apk_packages[*]}"
+    log_info "检测到 Alpine Linux，正在自动安装缺少的依赖：${apk_packages}"
 
-    if ! apk add --no-cache "${apk_packages[@]}"; then
+    # shellcheck disable=SC2086
+    if ! apk add --no-cache ${apk_packages}; then
         log_error "Alpine 依赖安装失败，请检查软件源和网络连接。"
         return 1
     fi
@@ -246,7 +257,7 @@ install_alpine_dependencies() {
 
 check_dependencies() {
     local command_name
-    local missing=()
+    local missing=""
 
     if is_alpine && command_exists apk; then
         if ! install_alpine_dependencies; then
@@ -271,20 +282,20 @@ check_dependencies() {
         tail; do
 
         if ! command_exists "${command_name}"; then
-            missing+=("${command_name}")
+            missing="${missing:+${missing} }${command_name}"
         fi
     done
 
     if ! detect_init_system; then
         if is_alpine; then
-            missing+=("openrc")
+            missing="${missing:+${missing} }openrc"
         else
-            missing+=("systemctl")
+            missing="${missing:+${missing} }systemctl"
         fi
     fi
 
-    if ((${#missing[@]} > 0)); then
-        log_error "缺少必要命令：${missing[*]}"
+    if [[ -n "${missing}" ]]; then
+        log_error "缺少必要命令：${missing}"
 
         echo
         log_tip "Debian / Ubuntu："
@@ -1117,11 +1128,123 @@ get_current_version() {
             true
     )"
 
-    if [[ "${output}" =~ ([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+    local version_re='([0-9]+\.[0-9]+\.[0-9]+)'
+    if [[ "${output}" =~ ${version_re} ]]; then
         printf 'v%s\n' "${BASH_REMATCH[1]}"
     else
         printf '%s\n' "unknown"
     fi
+}
+
+
+validate_release_tag() {
+    local tag="$1"
+    local tag_re='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+    [[ "${tag}" =~ ${tag_re} ]]
+}
+
+
+compute_sha256() {
+    local file="$1"
+    if command_exists sha256sum; then
+        sha256sum "${file}" | awk '{print tolower($1)}'
+    elif command_exists openssl; then
+        openssl dgst -sha256 "${file}" | awk '{print tolower($NF)}'
+    else
+        return 1
+    fi
+}
+
+
+get_release_asset_sha256() {
+    local version="$1"
+    local asset_name="$2"
+    local release_api="https://api.github.com/repos/${REALM_REPO}/releases/tags/${version}"
+    local release_json=""
+    local digest=""
+
+    release_json="$(
+        curl \
+            --proto '=https' \
+            --tlsv1.2 \
+            --fail \
+            --silent \
+            --show-error \
+            --location \
+            --connect-timeout 10 \
+            --max-time 30 \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: realm-manager-script" \
+            "${release_api}" 2>/dev/null || true
+    )"
+
+    if [[ -z "${release_json}" ]]; then
+        return 1
+    fi
+
+    # 从 GitHub Release API 的资产对象（depth == 2）中提取对应文件的 digest ("sha256:<64hex>")，
+    # 避免资产内部嵌套的 uploader 对象（depth == 3）干扰匹配状态。
+    digest="$(
+        printf '%s\n' "${release_json}" \
+            | awk '
+                {
+                    gsub(/\{/, "\n{\n")
+                    gsub(/\}/, "\n}\n")
+                    gsub(/,/, "\n")
+                    print
+                }
+            ' \
+            | awk -v target="${asset_name}" '
+                BEGIN { depth = 0; matched = 0; sha = "" }
+                /^[[:space:]]*\{[[:space:]]*$/ {
+                    depth++
+                    if (depth == 2) {
+                        matched = 0
+                        sha = ""
+                    }
+                    next
+                }
+                /^[[:space:]]*\}[[:space:]]*$/ {
+                    if (depth == 2 && matched && sha != "") {
+                        print tolower(sha)
+                        exit 0
+                    }
+                    if (depth == 2) {
+                        matched = 0
+                        sha = ""
+                    }
+                    if (depth > 0) depth--
+                    next
+                }
+                depth == 2 && index($0, "\"name\"") > 0 && index($0, "\"" target "\"") > 0 {
+                    matched = 1
+                }
+                depth == 2 && $0 ~ /"digest"[[:space:]]*:[[:space:]]*"sha256:[0-9a-fA-F]+"/ {
+                    val = $0
+                    sub(/.*"sha256:/, "", val)
+                    sub(/".*/, "", val)
+                    sha = val
+                }
+            '
+    )"
+
+    local hex_re='^[0-9a-f]{64}$'
+    if [[ "${digest}" =~ ${hex_re} ]]; then
+        printf '%s\n' "${digest}"
+        return 0
+    fi
+    return 1
+}
+
+
+check_tar_safe() {
+    local archive="$1"
+    local entries=""
+    entries="$(tar -tzf "${archive}" 2>/dev/null)" || return 1
+    if printf '%s\n' "${entries}" | awk '/^\// || /(^|\/)\.\.(\/|$)/ { found = 1 } END { exit !found }'; then
+        return 1
+    fi
+    return 0
 }
 
 
@@ -1133,6 +1256,7 @@ get_latest_version() {
     local api_response=""
     local latest_version=""
     local effective_url=""
+    local tag_re='"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)"'
 
     # --------------------------------------------------------
     # 优先使用 GitHub API
@@ -1140,6 +1264,8 @@ get_latest_version() {
 
     if api_response="$(
         curl \
+            --proto '=https' \
+            --tlsv1.2 \
             --fail \
             --silent \
             --show-error \
@@ -1151,7 +1277,7 @@ get_latest_version() {
             "${GITHUB_API}"
     )"; then
 
-        if [[ "${api_response}" =~ \"tag_name\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+        if [[ "${api_response}" =~ ${tag_re} ]]; then
             latest_version="${BASH_REMATCH[1]}"
         fi
     fi
@@ -1164,6 +1290,8 @@ get_latest_version() {
 
         if effective_url="$(
             curl \
+                --proto '=https' \
+                --tlsv1.2 \
                 --silent \
                 --show-error \
                 --location \
@@ -1182,7 +1310,7 @@ get_latest_version() {
         fi
     fi
 
-    if [[ -z "${latest_version}" ]]; then
+    if [[ -z "${latest_version}" ]] || ! validate_release_tag "${latest_version}"; then
         return 1
     fi
 
@@ -1206,24 +1334,35 @@ download_realm_release() {
     local tmp_dir="$2"
 
     local suffix
+    local asset_name
     local archive
     local download_url
+    local expected_sha=""
+    local actual_sha=""
+    local hex_re='^[0-9a-f]{64}$'
     local extracted_realm=""
-    local candidate=""
+
+    if ! validate_release_tag "${version}"; then
+        log_error "非法的 Realm 版本号：${version}" >&2
+        return 1
+    fi
 
     if ! suffix="$(get_arch)"; then
         log_error "不支持 CPU 架构：$(uname -m)" >&2
         return 1
     fi
 
+    asset_name="realm-${suffix}.tar.gz"
     archive="${tmp_dir}/realm.tar.gz"
 
-    download_url="https://github.com/${REALM_REPO}/releases/download/${version}/realm-${suffix}.tar.gz"
+    download_url="https://github.com/${REALM_REPO}/releases/download/${version}/${asset_name}"
 
     printf '%b\n' \
         "${INFO} 下载地址：${download_url}" >&2
 
     if ! curl \
+        --proto '=https' \
+        --tlsv1.2 \
         --fail \
         --location \
         --show-error \
@@ -1238,11 +1377,44 @@ download_realm_release() {
     fi
 
     # --------------------------------------------------------
-    # 压缩包完整性检测
+    # SHA-256 完整性校验（优先 REALM_EXPECTED_SHA256，其次 GitHub Release API digest）
+    # --------------------------------------------------------
+
+    if [[ -n "${REALM_EXPECTED_SHA256:-}" ]]; then
+        expected_sha="$(printf '%s' "${REALM_EXPECTED_SHA256}" | tr '[:upper:]' '[:lower:]')"
+        if [[ ! "${expected_sha}" =~ ${hex_re} ]]; then
+            log_error "环境变量 REALM_EXPECTED_SHA256 格式无效。" >&2
+            return 1
+        fi
+    else
+        expected_sha="$(get_release_asset_sha256 "${version}" "${asset_name}" || true)"
+    fi
+
+    if [[ -n "${expected_sha}" ]]; then
+        if ! actual_sha="$(compute_sha256 "${archive}")"; then
+            log_error "缺少 sha256sum 或 openssl，无法校验 Realm 压缩包完整性。" >&2
+            return 1
+        fi
+        if [[ "${actual_sha}" != "${expected_sha}" ]]; then
+            log_error "Realm 压缩包 SHA-256 校验失败！（期望: ${expected_sha}，实际: ${actual_sha}）" >&2
+            return 1
+        fi
+        printf '%b\n' "${INFO} SHA-256 完整性校验通过。" >&2
+    else
+        printf '%b\n' "${TIP} 未能从 GitHub API 获取官方 SHA-256 摘要，跳过摘要比对（可通过 REALM_EXPECTED_SHA256 强制校验）。" >&2
+    fi
+
+    # --------------------------------------------------------
+    # 压缩包完整性与路径安全检测
     # --------------------------------------------------------
 
     if ! tar -tzf "${archive}" >/dev/null 2>&1; then
         log_error "下载文件不是有效 tar.gz 压缩包。" >&2
+        return 1
+    fi
+
+    if ! check_tar_safe "${archive}"; then
+        log_error "压缩包包含非法路径（绝对路径或 .. 穿越），拒绝解压。" >&2
         return 1
     fi
 
@@ -1255,16 +1427,13 @@ download_realm_release() {
         return 1
     fi
 
-    while IFS= read -r candidate; do
-        extracted_realm="${candidate}"
-        break
-    done < <(
+    extracted_realm="$(
         find "${tmp_dir}" \
             -maxdepth 3 \
             -type f \
             -name realm \
-            -print
-    )
+            -print | head -n 1 || true
+    )"
 
     if [[ -z "${extracted_realm}" ]]; then
         log_error "压缩包中未找到 Realm 二进制。" >&2
@@ -1374,6 +1543,7 @@ install_realm() {
     log_info "最新版本：${latest_version}"
 
     tmp_dir="$(mktemp -d)"
+    ACTIVE_TMP_DIR="${tmp_dir}"
 
     if ! realm_file="$(
         download_realm_release \
@@ -1381,7 +1551,7 @@ install_realm() {
             "${tmp_dir}"
     )"; then
 
-        rm -rf -- "${tmp_dir}"
+        cleanup_active_tmp
         return
     fi
 
@@ -1396,12 +1566,12 @@ install_realm() {
 
         log_error "Realm 安装失败。"
 
-        rm -rf -- "${tmp_dir}"
+        cleanup_active_tmp
 
         return
     fi
 
-    rm -rf -- "${tmp_dir}"
+    cleanup_active_tmp
 
     init_env
 
@@ -1863,6 +2033,14 @@ list_rules() {
             continue
         fi
 
+        if [[ "${line}" =~ ^[[:space:]]*\[ ]]; then
+            if ((in_endpoint == 1)); then
+                print_endpoint_row
+                in_endpoint=0
+            fi
+            continue
+        fi
+
         if ((in_endpoint == 0)); then
             continue
         fi
@@ -1871,7 +2049,8 @@ list_rules() {
         # listen
         # ----------------------------------------------------
 
-        if [[ "${line}" =~ ^[[:space:]]*listen[[:space:]]*=[[:space:]]*\"([^\"]*)\" ]]; then
+        local listen_re='^[[:space:]]*listen[[:space:]]*=[[:space:]]*"([^"]*)"'
+        if [[ "${line}" =~ ${listen_re} ]]; then
 
             listen="${BASH_REMATCH[1]}"
 
@@ -1882,7 +2061,8 @@ list_rules() {
         # remote
         # ----------------------------------------------------
 
-        if [[ "${line}" =~ ^[[:space:]]*remote[[:space:]]*=[[:space:]]*\"([^\"]*)\" ]]; then
+        local remote_re='^[[:space:]]*remote[[:space:]]*=[[:space:]]*"([^"]*)"'
+        if [[ "${line}" =~ ${remote_re} ]]; then
 
             remote="${BASH_REMATCH[1]}"
 
@@ -2426,6 +2606,7 @@ update_realm() {
     # --------------------------------------------------------
 
     tmp_dir="$(mktemp -d)"
+    ACTIVE_TMP_DIR="${tmp_dir}"
 
     log_info "正在下载 Realm ${latest_version}..."
 
@@ -2435,7 +2616,7 @@ update_realm() {
             "${tmp_dir}"
     )"; then
 
-        rm -rf -- "${tmp_dir}"
+        cleanup_active_tmp
 
         return
     fi
@@ -2458,7 +2639,7 @@ update_realm() {
 
         log_error "无法备份当前 Realm。"
 
-        rm -rf -- "${tmp_dir}"
+        cleanup_active_tmp
 
         return
     fi
@@ -2478,7 +2659,7 @@ update_realm() {
 
         rm -f "${backup_file}"
 
-        rm -rf -- "${tmp_dir}"
+        cleanup_active_tmp
 
         return
     fi
@@ -2499,18 +2680,26 @@ update_realm() {
 
         rm -f "${backup_file}"
 
-        rm -rf -- "${tmp_dir}"
+        cleanup_active_tmp
 
         return
     fi
 
-    rm -rf -- "${tmp_dir}"
+    cleanup_active_tmp
 
     # --------------------------------------------------------
-    # 更新服务配置
+    # 更新服务配置（失败时回滚新二进制并清理备份）
     # --------------------------------------------------------
 
     if ! write_service_file; then
+        log_error "更新 Realm 服务配置失败，正在回滚旧版本二进制..."
+        if cp -a "${backup_file}" "${new_binary}" && mv -f "${new_binary}" "${REALM_BIN}"; then
+            rm -f "${backup_file}"
+            log_info "已回滚至旧版本二进制。"
+        else
+            rm -f "${new_binary}"
+            log_error "Realm 二进制回滚失败！旧版本备份保留在：${backup_file}"
+        fi
         return
     fi
 
@@ -2843,9 +3032,13 @@ main() {
 
         show_menu
 
-        read -r \
+        if ! read -r \
             -p "请选择操作 [0-9]: " \
-            choice
+            choice; then
+            echo
+            log_info "已退出。"
+            exit 0
+        fi
 
         case "${choice}" in
 

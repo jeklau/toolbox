@@ -23,6 +23,7 @@ diagnostics() {
             /usr/bin/journalctl -u ss-rust --no-pager -n 60 || true
         fi
     fi
+    rm -rf -- "$scratch"
     exit "$code"
 }
 trap diagnostics EXIT
@@ -120,6 +121,13 @@ EOF
 active
 wait_ports 22111 32111
 verify 22111 32111
+[[ $(stat -c '%a' /etc/shadowsocks-rust) == 700 ]]
+[[ $(stat -c '%a' /etc/shadowsocks-rust/config.json) == 600 ]]
+[[ $(stat -c '%a' /etc/shadowsocks-rust/subscribe) == 700 ]]
+[[ $(stat -c '%a' /etc/shadowsocks-rust/subscribe/subscribe.txt) == 600 ]]
+[[ $(stat -c '%a' /etc/shadowsocks-rust/subscribe/surge.conf) == 600 ]]
+[[ $(stat -c '%a' /etc/shadowsocks-rust/subscribe/clash.yaml) == 600 ]]
+[[ $(stat -c '%a' /etc/shadowsocks-rust/subscribe/info.txt) == 600 ]]
 [[ ! -f "$scratch/sysctl.log" ]]
 grep -q 'chronyc makestep' "$scratch/clock.log"
 if [[ $init == openrc ]]; then

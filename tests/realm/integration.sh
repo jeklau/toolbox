@@ -57,8 +57,14 @@ active() {
 # ------------------------------------------------------------------
 if [[ $init == openrc ]]; then
     # Verify Alpine starts without curl/openrc and realm.sh auto-installs them.
-    ! command -v curl >/dev/null 2>&1
-    ! command -v rc-service >/dev/null 2>&1
+    if command -v curl >/dev/null 2>&1; then
+        echo 'Expected curl to be absent before realm.sh install' >&2
+        exit 1
+    fi
+    if command -v rc-service >/dev/null 2>&1; then
+        echo 'Expected rc-service to be absent before realm.sh install' >&2
+        exit 1
+    fi
 else
     [[ -d /run/systemd/system ]]
     systemctl show --property=Version
@@ -192,7 +198,10 @@ y
 EOF
 
 grep -q '新规则已自动回滚' "$scratch/bad-rule.log"
-! grep -q 'invalid.listen.host:24199' /etc/realm/config.toml
+if grep -q 'invalid.listen.host:24199' /etc/realm/config.toml; then
+    echo 'Rolled-back rule unexpectedly remained in /etc/realm/config.toml' >&2
+    exit 1
+fi
 active
 python3 "$repo/tests/realm/verify.py" tcp 127.0.0.1 24101 127.0.0.1 24201
 echo 'PASS: bad rule automatic rollback'
@@ -223,6 +232,7 @@ exit 1
 EOF
 chmod +x "$scratch/fake-v999/realm"
 tar -czf "$scratch/fake-v999.tar.gz" -C "$scratch/fake-v999" realm
+fake_sha256="$(sha256sum "$scratch/fake-v999.tar.gz" | awk '{print $1}')"
 
 real_curl="$(command -v curl)"
 printf '%s\n' 'v9.9.9' > "$scratch/mock_version"
@@ -232,6 +242,11 @@ mock_ver="\$(cat "$scratch/mock_version")"
 case "\$*" in
     *api.github.com/repos/zhboner/realm/releases/latest*)
         printf '{"tag_name":"%s"}\n' "\$mock_ver"
+        exit 0
+        ;;
+    *api.github.com/repos/zhboner/realm/releases/tags/v9.9.9*)
+        printf '{"tag_name":"v9.9.9","assets":[{"name":"realm-x86_64-unknown-linux-gnu.tar.gz","digest":"sha256:%s"},{"name":"realm-x86_64-unknown-linux-musl.tar.gz","digest":"sha256:%s"},{"name":"realm-aarch64-unknown-linux-gnu.tar.gz","digest":"sha256:%s"},{"name":"realm-aarch64-unknown-linux-musl.tar.gz","digest":"sha256:%s"},{"name":"realm-armv7-unknown-linux-gnueabihf.tar.gz","digest":"sha256:%s"},{"name":"realm-armv7-unknown-linux-musleabihf.tar.gz","digest":"sha256:%s"}]}\n' \
+            "$fake_sha256" "$fake_sha256" "$fake_sha256" "$fake_sha256" "$fake_sha256" "$fake_sha256"
         exit 0
         ;;
     */releases/download/v9.9.9/*)
@@ -300,7 +315,10 @@ y
 EOF
 
 grep -q '规则 2 删除成功' "$scratch/delete-rule.log"
-! grep -q '127.0.0.2:24102' /etc/realm/config.toml
+if grep -q '127.0.0.2:24102' /etc/realm/config.toml; then
+    echo 'Deleted rule unexpectedly remained in /etc/realm/config.toml' >&2
+    exit 1
+fi
 active
 python3 "$repo/tests/realm/verify.py" tcp 127.0.0.1 24101 127.0.0.1 24201
 

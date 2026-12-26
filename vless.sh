@@ -46,6 +46,7 @@ section_title() { cecho "$C_MAGENTA$C_BOLD" "◆ $1" 1; }
 
 require_root_and_dependencies() {
     [ "$(id -u)" = 0 ] || { error "必须以 root 用户运行此脚本。"; exit 1; }
+    command -v systemctl >/dev/null 2>&1 || { error "仅支持 systemd 系统（未找到 systemctl）。"; exit 1; }
     local pm=""
     if command -v apt-get >/dev/null 2>&1; then pm=apt
     elif command -v dnf >/dev/null 2>&1; then pm=dnf
@@ -405,11 +406,9 @@ uninstall_xray() {
         error "仍检测到 Xray 文件或服务，请使用菜单 5 查看日志。"
         return 1
     fi
-    # 官方 --purge 不会删除本脚本及脚本生成在 /root 下的文件。
-    rm -f "$ENCRYPTION_INFO" "$REALITY_INFO" "$SUBSCRIPTION_INFO"
+    # 官方 --purge 不会删除脚本生成在 /root 下的文件。
     rm -rf /tmp/xray-rollback.* /tmp/xray-install-rollback.* 2>/dev/null || true
-    if [ -f "${0:-}" ]; then rm -f -- "$0" || true; fi
-    success "Xray、配置、客户端信息及本脚本已清除。"
+    success "Xray、配置及客户端信息已清除（脚本文件已保留）。"
 }
 
 rollback_config() {
@@ -485,10 +484,14 @@ update_xray() {
     return 1
 }
 abort_install() {
+    local had_prev_xray=false
+    [ -n "$INSTALL_ROLLBACK_DIR" ] && [ -e "$INSTALL_ROLLBACK_DIR/xray" ] && had_prev_xray=true
     disable_fresh_service
     restore_install_snapshot || true
     clear_rollback
-    systemctl restart xray 2>/dev/null || true
+    if [ "$had_prev_xray" = true ]; then
+        systemctl restart xray 2>/dev/null || true
+    fi
     return 1
 }
 uri_encode() { jq -nr --arg value "$1" '$value | @uri'; }
@@ -522,11 +525,15 @@ install_selected() {
         write_config "$port" "$uuid" "$dec" "$enc" encryption || { abort_install; return 1; }
     fi
     if ! restart_xray; then
+        local had_prev_xray=false
+        [ -n "$INSTALL_ROLLBACK_DIR" ] && [ -e "$INSTALL_ROLLBACK_DIR/xray" ] && had_prev_xray=true
         disable_fresh_service
         restore_install_snapshot || true
         clear_rollback
-        if ! restart_xray; then
-            error "回滚后 Xray 仍未运行，请立即检查服务和配置。"
+        if [ "$had_prev_xray" = true ]; then
+            if ! restart_xray; then
+                error "回滚后 Xray 仍未运行，请立即检查服务和配置。"
+            fi
         fi
         return 1
     fi
@@ -563,7 +570,7 @@ interactive_install() {
 }
 
 modify_config() {
-    local current_mode target_mode choice port uuid sni="" sid="20220701" dec enc private public pair keys input
+    local current_mode target_mode choice port uuid sni="" sid="20220701" dec enc private="" public="" pair keys input
     if [ ! -f "$XRAY_CONFIG" ] || [ ! -f "$ENCRYPTION_INFO" ]; then
         error "未检测到可修改的 Xray 配置。"
         return 1
@@ -735,7 +742,11 @@ EOF
 
 main() {
     require_root_and_dependencies
-    if [ "${1:-}" != install ]; then main_menu; return; fi
+    if [ "$#" -eq 0 ]; then main_menu; return; fi
+    if [ "$1" != install ]; then
+        error "未知子命令: $1（使用 --help 查看用法）。"
+        exit 2
+    fi
     shift
     local port=443 uuid="" sni="" sid=20220701
     while [ "$#" -gt 0 ]; do

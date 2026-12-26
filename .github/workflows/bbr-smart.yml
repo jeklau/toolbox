@@ -41,7 +41,7 @@ jobs:
             -e BBR_TEST_DISPOSABLE=1 \
             -v /lib/modules:/lib/modules:ro -v "$PWD:/repo:ro" -w /repo \
             "alpine:$ALPINE_VERSION" sh -ec '
-              ! command -v bash
+              if command -v bash >/dev/null 2>&1; then exit 1; fi
               apk add --no-cache openrc
               sh -n bbr-smart.sh
               sh tests/bbr-smart/cases.sh

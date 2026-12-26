@@ -36,7 +36,7 @@ jobs:
           docker run --rm --init --ulimit nofile=65535:65535 \
             -e SS_RUST_TEST_ENV=disposable \
             -v "$PWD:/repo:ro" -w /repo "alpine:$ALPINE_VERSION" \
-            sh -ec '! command -v bash; sh ./ss-rust.sh --help; exec bash tests/ss-rust/integration.sh openrc'
+            sh -ec 'if command -v bash >/dev/null 2>&1; then exit 1; fi; sh ./ss-rust.sh --help; exec bash tests/ss-rust/integration.sh openrc'
   systemd:
     name: Ubuntu 24.04 / systemd
     runs-on: ubuntu-24.04
@@ -45,10 +45,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check syntax and ShellCheck errors
+      - name: Check syntax and ShellCheck warnings
         run: |
+          sh -n ss-rust.sh
           bash -n ss-rust.sh
           bash -n tests/ss-rust/integration.sh
-          shellcheck --severity=error ss-rust.sh tests/ss-rust/integration.sh
+          shellcheck --severity=warning ss-rust.sh tests/ss-rust/integration.sh
       - name: Test installation and systemd lifecycle
         run: sudo env SS_RUST_TEST_ENV=disposable bash tests/ss-rust/integration.sh systemd

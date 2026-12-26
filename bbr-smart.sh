@@ -224,6 +224,8 @@ persist_modules() {
         printf '%s\n' tcp_bbr
         if [ "$CHOSEN_QDISC" = fq ]; then
             printf '%s\n' sch_fq
+        elif [ "$CHOSEN_QDISC" = fq_codel ] && [ "$OS" != openwrt ]; then
+            printf '%s\n' sch_fq_codel
         fi
     } > "$module_dir/$module_file"
     if [ "$OS" = alpine ]; then
@@ -273,6 +275,7 @@ apply_config() {
     # 幂等性：移除旧的 BBR 配置
     sed -i '/# === BBR Blast Smooth/,/# === END BBR/d' /etc/sysctl.conf 2>/dev/null || true
 
+    block_tmp=$(mktemp)
     {
         cat <<SYSCTL
 
@@ -302,7 +305,17 @@ SYSCTL
             fi
         }
         printf '%s\n' "# === END BBR ==="
-    } >> /etc/sysctl.conf
+    } > "$block_tmp"
+
+    cat "$block_tmp" >> /etc/sysctl.conf
+
+    # Debian 13+ (procps 4.0.4-5+) 移除了 /etc/sysctl.d/99-sysctl.conf -> ../sysctl.conf，
+    # systemd-sysctl 开机仅读取 /etc/sysctl.d/*.conf，因此同步落盘到独立 drop-in。
+    if { [ "$OS" = debian ] || [ "$OS" = ubuntu ]; } && [ -d /etc/sysctl.d ] && [ ! -e /etc/sysctl.d/99-sysctl.conf ]; then
+        cp "$block_tmp" /etc/sysctl.d/99-bbr-smart.conf
+        chmod 644 /etc/sysctl.d/99-bbr-smart.conf
+    fi
+    rm -f "$block_tmp"
 
     printf '%b\n' "${GREEN}✓ 优化参数已写入系统配置${NC}"
 }
