@@ -1,9 +1,30 @@
-#!/usr/bin/env bash
+#!/bin/sh
+# shellcheck shell=bash
+# Alpine 可使用 sh realm.sh 启动；仅以下引导段使用 POSIX sh 语法。
+if [ -z "${BASH_VERSION:-}" ]; then
+    if [ ! -f "$0" ]; then
+        printf '%s\n' '请先下载脚本，再运行 sh realm.sh；不要通过管道传给 sh。' >&2
+        exit 1
+    fi
+    if ! command -v bash >/dev/null 2>&1; then
+        if command -v apk >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
+            apk add --no-cache bash || exit 1
+        else
+            printf '%s\n' '请先安装 Bash，再运行此脚本。' >&2
+            exit 1
+        fi
+    fi
+    exec bash "$0" "$@"
+fi
 
 set -Eeuo pipefail
 
 # ============================================================
 # Realm 一键转发管理脚本
+#
+# 系统：
+#   - systemd Linux（Debian / Ubuntu / CentOS / Rocky / AlmaLinux 等）
+#   - Alpine Linux（OpenRC + musl）
 #
 # 支持：
 #   - Realm 自动安装 / 修复
@@ -51,7 +72,13 @@ REALM_BIN="/usr/local/bin/realm"
 CONF_DIR="/etc/realm"
 CONF_FILE="${CONF_DIR}/config.toml"
 
-SERVICE_FILE="/etc/systemd/system/realm.service"
+SYSTEMD_SERVICE_FILE="/etc/systemd/system/realm.service"
+OPENRC_SERVICE_FILE="/etc/init.d/realm"
+OPENRC_LOG_FILE="/var/log/realm.log"
+OPENRC_PID_FILE="/run/realm.pid"
+SERVICE_FILE="${SYSTEMD_SERVICE_FILE}"
+
+INIT_SYSTEM=""
 
 REALM_REPO="zhboner/realm"
 
@@ -100,7 +127,7 @@ check_root() {
 
 
 # ============================================================
-# 命令检测
+# 系统与命令检测
 # ============================================================
 
 command_exists() {
@@ -108,14 +135,128 @@ command_exists() {
 }
 
 
+is_alpine() {
+    [[ -f /etc/alpine-release ]]
+}
+
+
+detect_init_system() {
+    if [[ -d /run/systemd/system ]] && command_exists systemctl; then
+        INIT_SYSTEM="systemd"
+        SERVICE_FILE="${SYSTEMD_SERVICE_FILE}"
+        return 0
+    fi
+
+    if command_exists rc-service && command_exists rc-update; then
+        INIT_SYSTEM="openrc"
+        SERVICE_FILE="${OPENRC_SERVICE_FILE}"
+        return 0
+    fi
+
+    if command_exists systemctl; then
+        INIT_SYSTEM="systemd"
+        SERVICE_FILE="${SYSTEMD_SERVICE_FILE}"
+        return 0
+    fi
+
+    INIT_SYSTEM=""
+
+    if is_alpine; then
+        SERVICE_FILE="${OPENRC_SERVICE_FILE}"
+    else
+        SERVICE_FILE="${SYSTEMD_SERVICE_FILE}"
+    fi
+
+    return 1
+}
+
+
+require_init_system() {
+    if ! detect_init_system; then
+        if is_alpine; then
+            log_error "未检测到 OpenRC 服务管理器，请先运行 apk add --no-cache openrc 或执行菜单 1 自动安装依赖。"
+        else
+            log_error "未检测到受支持的服务管理器（systemd / OpenRC）。"
+        fi
+        return 1
+    fi
+
+    return 0
+}
+
+
+get_init_label() {
+    detect_init_system || true
+
+    case "${INIT_SYSTEM}" in
+        openrc)
+            printf '%s\n' "OpenRC"
+            ;;
+
+        systemd)
+            printf '%s\n' "systemd"
+            ;;
+
+        *)
+            printf '%s\n' "系统"
+            ;;
+    esac
+}
+
+
+install_alpine_dependencies() {
+    local apk_packages=()
+    local need_ca=0
+
+    if ! command_exists curl; then
+        apk_packages+=("curl")
+        need_ca=1
+    fi
+
+    if [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+        need_ca=1
+    fi
+
+    if ((need_ca == 1)); then
+        apk_packages+=("ca-certificates")
+    fi
+
+    if ! command_exists tar; then
+        apk_packages+=("tar")
+    fi
+
+    if ! detect_init_system; then
+        apk_packages+=("openrc")
+    fi
+
+    if ((${#apk_packages[@]} == 0)); then
+        return 0
+    fi
+
+    log_info "检测到 Alpine Linux，正在自动安装缺少的依赖：${apk_packages[*]}"
+
+    if ! apk add --no-cache "${apk_packages[@]}"; then
+        log_error "Alpine 依赖安装失败，请检查软件源和网络连接。"
+        return 1
+    fi
+
+    return 0
+}
+
+
 check_dependencies() {
     local command_name
     local missing=()
 
+    if is_alpine && command_exists apk; then
+        if ! install_alpine_dependencies; then
+            return 1
+        fi
+    fi
+
     for command_name in \
         curl \
         tar \
-        systemctl \
         awk \
         sed \
         grep \
@@ -126,12 +267,21 @@ check_dependencies() {
         mv \
         rm \
         date \
-        head; do
+        head \
+        tail; do
 
         if ! command_exists "${command_name}"; then
             missing+=("${command_name}")
         fi
     done
+
+    if ! detect_init_system; then
+        if is_alpine; then
+            missing+=("openrc")
+        else
+            missing+=("systemctl")
+        fi
+    fi
 
     if ((${#missing[@]} > 0)); then
         log_error "缺少必要命令：${missing[*]}"
@@ -143,6 +293,10 @@ check_dependencies() {
         echo
         log_tip "CentOS / Rocky / AlmaLinux："
         echo "dnf install -y curl tar"
+
+        echo
+        log_tip "Alpine Linux："
+        echo "apk add --no-cache curl ca-certificates tar openrc"
 
         return 1
     fi
@@ -161,26 +315,53 @@ realm_installed() {
 
 
 service_exists() {
+    detect_init_system || true
     [[ -f "${SERVICE_FILE}" ]]
 }
 
 
 # ============================================================
-# CPU 架构
+# CPU 架构与 C 库检测
 # ============================================================
+
+get_libc() {
+    local ldd_output=""
+
+    if is_alpine; then
+        printf '%s\n' "musl"
+        return 0
+    fi
+
+    if command_exists ldd; then
+        ldd_output="$(ldd --version 2>&1 || true)"
+        if [[ "${ldd_output}" == *musl* || "${ldd_output}" == *MUSL* ]]; then
+            printf '%s\n' "musl"
+            return 0
+        fi
+    fi
+
+    printf '%s\n' "gnu"
+}
+
 
 get_arch() {
     local arch
+    local libc
 
     arch="$(uname -m)"
+    libc="$(get_libc)"
 
     case "${arch}" in
         x86_64 | amd64)
-            printf '%s\n' "x86_64-unknown-linux-gnu"
+            printf 'x86_64-unknown-linux-%s\n' "${libc}"
             ;;
 
         aarch64 | arm64)
-            printf '%s\n' "aarch64-unknown-linux-gnu"
+            printf 'aarch64-unknown-linux-%s\n' "${libc}"
+            ;;
+
+        armv7l | armv7)
+            printf 'armv7-unknown-linux-%seabihf\n' "${libc}"
             ;;
 
         *)
@@ -469,11 +650,13 @@ backup_config() {
 
 
 # ============================================================
-# Systemd
+# 服务管理（systemd / OpenRC）
 # ============================================================
 
-write_service_file() {
-    cat >"${SERVICE_FILE}" <<EOF
+write_systemd_service_file() {
+    mkdir -p /etc/systemd/system
+
+    cat >"${SYSTEMD_SERVICE_FILE}" <<EOF
 [Unit]
 Description=Realm TCP/UDP Forwarder
 Documentation=https://github.com/${REALM_REPO}
@@ -501,21 +684,306 @@ EOF
 }
 
 
+write_openrc_service_file() {
+    mkdir -p /etc/init.d
+
+    cat >"${OPENRC_SERVICE_FILE}" <<EOF
+#!/sbin/openrc-run
+name="realm"
+description="Realm TCP/UDP Forwarder"
+supervisor="supervise-daemon"
+command="${REALM_BIN}"
+command_args="-c ${CONF_FILE}"
+directory="${CONF_DIR}"
+pidfile="${OPENRC_PID_FILE}"
+respawn_delay=3
+respawn_max=5
+respawn_period=30
+output_log="${OPENRC_LOG_FILE}"
+error_log="${OPENRC_LOG_FILE}"
+
+_realm_nofile_limit() {
+    _hard="\$(ulimit -Hn 2>/dev/null || true)"
+    case "\$_hard" in
+        unlimited)
+            printf '%s\n' "1048576"
+            ;;
+        '' | *[!0-9]*)
+            printf '%s\n' "65535"
+            ;;
+        *)
+            if [ "\$_hard" -ge 1048576 ]; then
+                printf '%s\n' "1048576"
+            else
+                printf '%s\n' "\$_hard"
+            fi
+            ;;
+    esac
+}
+
+rc_ulimit="-n \$(_realm_nofile_limit)"
+
+depend() {
+    need net
+    after firewall
+}
+
+start_pre() {
+    export RUST_BACKTRACE=1
+    checkpath --file --mode 0600 --owner root:root "\$output_log"
+}
+EOF
+
+    chmod 0755 "${OPENRC_SERVICE_FILE}"
+}
+
+
+write_service_file() {
+    if ! require_init_system; then
+        return 1
+    fi
+
+    case "${INIT_SYSTEM}" in
+        openrc)
+            write_openrc_service_file
+            ;;
+
+        systemd)
+            write_systemd_service_file
+            ;;
+
+        *)
+            return 1
+            ;;
+    esac
+}
+
+
+reload_service_manager() {
+    detect_init_system || return 0
+
+    case "${INIT_SYSTEM}" in
+        systemd)
+            systemctl daemon-reload
+            ;;
+
+        openrc)
+            return 0
+            ;;
+    esac
+}
+
+
+enable_service() {
+    if ! require_init_system; then
+        return 1
+    fi
+
+    case "${INIT_SYSTEM}" in
+        openrc)
+            rc-update add realm default >/dev/null 2>&1
+            ;;
+
+        systemd)
+            systemctl enable realm >/dev/null 2>&1
+            ;;
+    esac
+}
+
+
+disable_service() {
+    detect_init_system || return 0
+
+    case "${INIT_SYSTEM}" in
+        openrc)
+            rc-update del realm default >/dev/null 2>&1 || true
+            ;;
+
+        systemd)
+            systemctl disable realm >/dev/null 2>&1 || true
+            ;;
+    esac
+}
+
+
+reset_failed_service() {
+    local rc=0
+
+    detect_init_system || return 0
+
+    case "${INIT_SYSTEM}" in
+        openrc)
+            if service_exists; then
+                rc-service realm status >/dev/null 2>&1 || rc=$?
+                if ((rc != 0 && rc != 3)); then
+                    rc-service realm zap >/dev/null 2>&1 || true
+                fi
+            fi
+            ;;
+
+        systemd)
+            systemctl reset-failed realm 2>/dev/null || true
+            ;;
+    esac
+}
+
+
+stop_service() {
+    detect_init_system || return 0
+
+    case "${INIT_SYSTEM}" in
+        openrc)
+            if service_exists; then
+                rc-service realm stop >/dev/null 2>&1 || true
+                reset_failed_service
+            fi
+            ;;
+
+        systemd)
+            systemctl stop realm 2>/dev/null || true
+            ;;
+    esac
+}
+
+
+get_openrc_child_pid() {
+    local sup_pid=""
+    local status_file
+    local pid=""
+    local ppid=""
+    local state=""
+    local line=""
+
+    if [[ ! -r "${OPENRC_PID_FILE}" ]]; then
+        return 0
+    fi
+
+    read -r sup_pid <"${OPENRC_PID_FILE}" || true
+
+    if [[ ! "${sup_pid}" =~ ^[0-9]+$ ]]; then
+        return 0
+    fi
+
+    if ! kill -0 "${sup_pid}" 2>/dev/null; then
+        return 0
+    fi
+
+    for status_file in /proc/[0-9]*/status; do
+        [[ -r "${status_file}" ]] || continue
+        pid="${status_file#/proc/}"
+        pid="${pid%/status}"
+        ppid=""
+        state=""
+
+        while IFS= read -r line; do
+            case "${line}" in
+                State:*)
+                    state="${line#State:}"
+                    state="${state#"${state%%[![:space:]]*}"}"
+                    ;;
+
+                PPid:*)
+                    ppid="${line#PPid:}"
+                    ppid="${ppid#"${ppid%%[![:space:]]*}"}"
+                    ;;
+            esac
+
+            if [[ -n "${state}" && -n "${ppid}" ]]; then
+                break
+            fi
+        done <"${status_file}" 2>/dev/null || continue
+
+        if [[ "${ppid}" == "${sup_pid}" && "${state}" != Z* ]]; then
+            printf '%s\n' "${pid}"
+            return 0
+        fi
+    done
+
+    return 0
+}
+
+
+service_is_active() {
+    local child_pid=""
+
+    detect_init_system || return 1
+
+    case "${INIT_SYSTEM}" in
+        openrc)
+            if ! service_exists; then
+                return 1
+            fi
+
+            if ! rc-service realm status >/dev/null 2>&1; then
+                return 1
+            fi
+
+            child_pid="$(get_openrc_child_pid)"
+            [[ -n "${child_pid}" ]]
+            ;;
+
+        systemd)
+            systemctl is-active --quiet realm 2>/dev/null
+            ;;
+
+        *)
+            return 1
+            ;;
+    esac
+}
+
+
+show_service_status_detail() {
+    detect_init_system || return 0
+
+    case "${INIT_SYSTEM}" in
+        openrc)
+            rc-service realm status || true
+            ;;
+
+        systemd)
+            systemctl status \
+                realm \
+                --no-pager \
+                -l || true
+            ;;
+    esac
+}
+
+
 # ============================================================
 # Realm 最近日志
 # ============================================================
 
 show_recent_logs() {
+    detect_init_system || true
+
     echo
 
     printf '%b\n' \
         "${YELLOW}================ Realm 最近日志 ================${PLAIN}"
 
-    journalctl \
-        -u realm \
-        -n 30 \
-        --no-pager \
-        -o cat 2>/dev/null || true
+    case "${INIT_SYSTEM}" in
+        openrc)
+            if [[ -f "${OPENRC_LOG_FILE}" ]]; then
+                tail -n 30 "${OPENRC_LOG_FILE}" 2>/dev/null || true
+            else
+                log_tip "暂无日志文件：${OPENRC_LOG_FILE}"
+            fi
+            ;;
+
+        systemd)
+            journalctl \
+                -u realm \
+                -n 30 \
+                --no-pager \
+                -o cat 2>/dev/null || true
+            ;;
+
+        *)
+            log_tip "当前系统未检测到受支持的服务日志来源。"
+            ;;
+    esac
 
     printf '%b\n' \
         "${YELLOW}=================================================${PLAIN}"
@@ -529,37 +997,106 @@ show_recent_logs() {
 # ============================================================
 
 restart_realm_checked() {
-    systemctl reset-failed realm 2>/dev/null || true
+    local pid1=""
+    local pid2=""
 
-    if ! systemctl restart realm; then
-        log_error "systemd 无法启动 Realm。"
-
-        show_recent_logs
-
+    if ! require_init_system; then
         return 1
     fi
 
-    sleep 1
+    reset_failed_service
 
-    if ! systemctl is-active --quiet realm; then
-        log_error "Realm 启动后立即退出。"
+    case "${INIT_SYSTEM}" in
+        openrc)
+            if rc-service realm status >/dev/null 2>&1; then
+                if ! rc-service realm restart; then
+                    log_error "OpenRC 无法重启 Realm。"
+                    show_recent_logs
+                    return 1
+                fi
+            else
+                if ! rc-service realm start; then
+                    log_error "OpenRC 无法启动 Realm。"
+                    show_recent_logs
+                    return 1
+                fi
+            fi
 
-        show_recent_logs
+            sleep 1
 
-        return 1
-    fi
+            if ! rc-service realm status >/dev/null 2>&1; then
+                stop_service
+                log_error "Realm 启动后立即退出。"
+                show_recent_logs
+                return 1
+            fi
 
-    sleep 1
+            pid1="$(get_openrc_child_pid)"
 
-    if ! systemctl is-active --quiet realm; then
-        log_error "Realm 启动后运行异常。"
+            if [[ -z "${pid1}" ]]; then
+                stop_service
+                log_error "Realm 启动后立即退出。"
+                show_recent_logs
+                return 1
+            fi
 
-        show_recent_logs
+            sleep 1
 
-        return 1
-    fi
+            if ! rc-service realm status >/dev/null 2>&1; then
+                stop_service
+                log_error "Realm 启动后运行异常。"
+                show_recent_logs
+                return 1
+            fi
 
-    return 0
+            pid2="$(get_openrc_child_pid)"
+
+            if [[ -z "${pid2}" || "${pid2}" != "${pid1}" ]]; then
+                stop_service
+                log_error "Realm 启动后运行异常。"
+                show_recent_logs
+                return 1
+            fi
+
+            return 0
+            ;;
+
+        systemd)
+            if ! systemctl restart realm; then
+                log_error "systemd 无法启动 Realm。"
+
+                show_recent_logs
+
+                return 1
+            fi
+
+            sleep 1
+
+            if ! systemctl is-active --quiet realm; then
+                log_error "Realm 启动后立即退出。"
+
+                show_recent_logs
+
+                return 1
+            fi
+
+            sleep 1
+
+            if ! systemctl is-active --quiet realm; then
+                log_error "Realm 启动后运行异常。"
+
+                show_recent_logs
+
+                return 1
+            fi
+
+            return 0
+            ;;
+
+        *)
+            return 1
+            ;;
+    esac
 }
 
 
@@ -614,12 +1151,9 @@ get_latest_version() {
             "${GITHUB_API}"
     )"; then
 
-        latest_version="$(
-            printf '%s\n' "${api_response}" |
-                sed -nE \
-                    's/^[[:space:]]*"tag_name":[[:space:]]*"([^"]+)".*/\1/p' |
-                head -n 1
-        )"
+        if [[ "${api_response}" =~ \"tag_name\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+            latest_version="${BASH_REMATCH[1]}"
+        fi
     fi
 
     # --------------------------------------------------------
@@ -674,7 +1208,8 @@ download_realm_release() {
     local suffix
     local archive
     local download_url
-    local extracted_realm
+    local extracted_realm=""
+    local candidate=""
 
     if ! suffix="$(get_arch)"; then
         log_error "不支持 CPU 架构：$(uname -m)" >&2
@@ -720,14 +1255,16 @@ download_realm_release() {
         return 1
     fi
 
-    extracted_realm="$(
+    while IFS= read -r candidate; do
+        extracted_realm="${candidate}"
+        break
+    done < <(
         find "${tmp_dir}" \
             -maxdepth 3 \
             -type f \
             -name realm \
-            -print \
-            -quit
-    )"
+            -print
+    )
 
     if [[ -z "${extracted_realm}" ]]; then
         log_error "压缩包中未找到 Realm 二进制。" >&2
@@ -761,15 +1298,18 @@ install_realm() {
     local tmp_dir
     local realm_file
     local rule_count
+    local init_label
 
     if ! check_dependencies; then
         return
     fi
 
+    init_label="$(get_init_label)"
+
     # --------------------------------------------------------
     # 已经安装 Realm
     #
-    # 执行配置和 systemd 修复
+    # 执行配置和服务修复
     # --------------------------------------------------------
 
     if realm_installed; then
@@ -777,12 +1317,15 @@ install_realm() {
         log_tip "Realm 已安装，正在检查配置及服务..."
 
         init_env
-        write_service_file
 
-        systemctl daemon-reload
+        if ! write_service_file; then
+            return
+        fi
 
-        if ! systemctl enable realm >/dev/null 2>&1; then
-            log_error "无法启用 Realm systemd 服务。"
+        reload_service_manager
+
+        if ! enable_service; then
+            log_error "无法启用 Realm ${init_label} 服务。"
             return
         fi
 
@@ -799,7 +1342,7 @@ install_realm() {
 
         else
 
-            systemctl stop realm 2>/dev/null || true
+            stop_service
 
             log_info "Realm 配置已修复。"
             log_tip "当前没有转发规则，Realm 保持停止状态。"
@@ -844,6 +1387,8 @@ install_realm() {
 
     log_info "正在安装 Realm..."
 
+    mkdir -p "$(dirname "${REALM_BIN}")"
+
     if ! install \
         -m 0755 \
         "${realm_file}" \
@@ -859,12 +1404,15 @@ install_realm() {
     rm -rf -- "${tmp_dir}"
 
     init_env
-    write_service_file
 
-    systemctl daemon-reload
+    if ! write_service_file; then
+        return
+    fi
 
-    if ! systemctl enable realm >/dev/null 2>&1; then
-        log_error "无法启用 Realm 服务。"
+    reload_service_manager
+
+    if ! enable_service; then
+        log_error "无法启用 Realm ${init_label} 服务。"
         return
     fi
 
@@ -881,7 +1429,7 @@ install_realm() {
 
     else
 
-        systemctl stop realm 2>/dev/null || true
+        stop_service
 
         log_info "Realm 安装成功。"
         log_tip "当前没有转发规则。"
@@ -972,16 +1520,21 @@ add_rule() {
     init_env
 
     # --------------------------------------------------------
-    # 自动修复 systemd 服务
+    # 自动修复系统服务
     # --------------------------------------------------------
 
     if ! service_exists; then
-        log_tip "Realm systemd 服务不存在，正在创建..."
+        local init_label
+        init_label="$(get_init_label)"
 
-        write_service_file
+        log_tip "Realm ${init_label} 服务不存在，正在创建..."
 
-        systemctl daemon-reload
-        systemctl enable realm >/dev/null 2>&1 || true
+        if ! write_service_file; then
+            return
+        fi
+
+        reload_service_manager
+        enable_service || true
     fi
 
     echo
@@ -1204,7 +1757,7 @@ EOF
     if ((old_rule_count > 0)); then
         restart_realm_checked || true
     else
-        systemctl stop realm 2>/dev/null || true
+        stop_service
     fi
 
     log_error "新规则已自动回滚。"
@@ -1506,7 +2059,7 @@ delete_rule() {
 
     if ((remaining == 0)); then
 
-        systemctl stop realm 2>/dev/null || true
+        stop_service
 
         rm -f "${backup_file}"
 
@@ -1569,7 +2122,7 @@ clear_rules() {
 
         repair_endpoints_field
 
-        systemctl stop realm 2>/dev/null || true
+        stop_service
 
         log_tip "当前已经没有 Realm 转发规则。"
 
@@ -1638,7 +2191,7 @@ clear_rules() {
 
     repair_endpoints_field
 
-    systemctl stop realm 2>/dev/null || true
+    stop_service
 
     rm -f "${backup_file}"
 
@@ -1656,6 +2209,7 @@ clear_rules() {
 
 show_status() {
     local rule_count
+    local init_label
 
     echo
 
@@ -1676,8 +2230,10 @@ show_status() {
 
     echo
 
+    init_label="$(get_init_label)"
+
     if ! service_exists; then
-        log_error "Realm systemd 服务不存在。"
+        log_error "Realm ${init_label} 服务不存在。"
         return
     fi
 
@@ -1685,17 +2241,14 @@ show_status() {
     # 正常运行
     # --------------------------------------------------------
 
-    if systemctl is-active --quiet realm; then
+    if service_is_active; then
 
         printf '%b\n' \
             "${GREEN}● Realm 服务运行正常${PLAIN}"
 
         echo
 
-        systemctl status \
-            realm \
-            --no-pager \
-            -l || true
+        show_service_status_detail
 
         return
     fi
@@ -1725,10 +2278,7 @@ show_status() {
 
     echo
 
-    systemctl status \
-        realm \
-        --no-pager \
-        -l || true
+    show_service_status_detail
 
     show_recent_logs
 }
@@ -1740,14 +2290,17 @@ show_status() {
 
 restart_realm() {
     local rule_count
+    local init_label
 
     if ! realm_installed; then
         log_error "Realm 尚未安装。"
         return
     fi
 
+    init_label="$(get_init_label)"
+
     if ! service_exists; then
-        log_error "Realm systemd 服务不存在。"
+        log_error "Realm ${init_label} 服务不存在。"
         return
     fi
 
@@ -1757,7 +2310,7 @@ restart_realm() {
 
     if ((rule_count == 0)); then
 
-        systemctl stop realm 2>/dev/null || true
+        stop_service
 
         log_tip "当前没有转发规则，无需启动 Realm。"
 
@@ -1832,10 +2385,10 @@ update_realm() {
 
     if [[ "${current_version}" == "${latest_version}" ]]; then
 
-        # 顺便刷新 systemd 配置
-        write_service_file
-
-        systemctl daemon-reload
+        # 顺便刷新服务配置
+        if write_service_file; then
+            reload_service_manager
+        fi
 
         log_info "当前 Realm 已经是最新版本。"
 
@@ -1954,14 +2507,16 @@ update_realm() {
     rm -rf -- "${tmp_dir}"
 
     # --------------------------------------------------------
-    # 更新 systemd
+    # 更新服务配置
     # --------------------------------------------------------
 
-    write_service_file
+    if ! write_service_file; then
+        return
+    fi
 
-    systemctl daemon-reload
+    reload_service_manager
 
-    systemctl enable realm >/dev/null 2>&1 || true
+    enable_service || true
 
     rule_count="$(get_rule_count)"
 
@@ -1971,7 +2526,7 @@ update_realm() {
 
     if ((rule_count == 0)); then
 
-        systemctl stop realm 2>/dev/null || true
+        stop_service
 
         rm -f "${backup_file}"
 
@@ -2015,9 +2570,10 @@ update_realm() {
 
     log_tip "正在自动回滚旧版本..."
 
-    if ! cp -a \
-        "${backup_file}" \
-        "${REALM_BIN}"; then
+    if ! cp -a "${backup_file}" "${new_binary}" ||
+       ! mv -f "${new_binary}" "${REALM_BIN}"; then
+
+        rm -f "${new_binary}"
 
         log_error "Realm 二进制自动回滚失败！"
 
@@ -2054,6 +2610,8 @@ update_realm() {
 uninstall_realm() {
     local confirm
 
+    detect_init_system || true
+
     echo
 
     printf '%b\n' \
@@ -2074,6 +2632,9 @@ uninstall_realm() {
     echo "  ${REALM_BIN}"
     echo "  ${CONF_DIR}"
     echo "  ${SERVICE_FILE}"
+    if [[ "${INIT_SYSTEM}" == "openrc" ]]; then
+        echo "  ${OPENRC_LOG_FILE}"
+    fi
 
     echo
 
@@ -2091,11 +2652,16 @@ uninstall_realm() {
         return
     fi
 
-    systemctl stop realm 2>/dev/null || true
+    stop_service
 
-    systemctl disable realm 2>/dev/null || true
+    disable_service
 
     rm -f -- "${SERVICE_FILE}"
+
+    if [[ "${INIT_SYSTEM}" == "openrc" ]]; then
+        rm -f -- "${OPENRC_LOG_FILE}"
+        rm -f -- "${OPENRC_PID_FILE}"
+    fi
 
     rm -f -- "${REALM_BIN}"
 
@@ -2123,9 +2689,9 @@ uninstall_realm() {
         return
     fi
 
-    systemctl daemon-reload
+    reload_service_manager
 
-    systemctl reset-failed realm 2>/dev/null || true
+    reset_failed_service
 
     echo
 
@@ -2155,7 +2721,7 @@ show_menu() {
     fi
 
     if service_exists &&
-       systemctl is-active --quiet realm 2>/dev/null; then
+       service_is_active; then
 
         status="${GREEN}运行中${PLAIN}"
 
@@ -2218,11 +2784,58 @@ show_menu() {
 
 
 # ============================================================
+# 帮助信息
+# ============================================================
+
+show_help() {
+    cat <<'EOF'
+Realm 一键转发管理脚本
+
+用法:
+  sh realm.sh          启动交互式管理菜单（需要 root 权限）
+  sh realm.sh --help   显示此帮助信息
+
+支持系统:
+  - systemd Linux（Debian / Ubuntu / CentOS / Rocky / AlmaLinux 等）
+  - Alpine Linux（OpenRC + musl）
+
+支持架构:
+  - x86_64 / amd64
+  - aarch64 / arm64
+  - armv7l / armv7
+
+说明:
+  - Alpine 未安装 Bash 时，以 root 运行 sh realm.sh 会自动安装 Bash 并切换执行。
+  - Alpine 缺少依赖时会在安装 / 升级流程中自动通过 apk 安装。
+  - OpenRC 服务位于 /etc/init.d/realm（加入 default 运行级别），日志位于 /var/log/realm.log。
+  - systemd 服务位于 /etc/systemd/system/realm.service。
+  - 配置文件位于 /etc/realm/config.toml。
+EOF
+}
+
+
+# ============================================================
 # Main
 # ============================================================
 
 main() {
     local choice
+
+    case "${1:-}" in
+        "")
+            ;;
+
+        -h | --help)
+            show_help
+            exit 0
+            ;;
+
+        *)
+            log_error "不支持的参数：$1"
+            log_tip "请使用 --help 查看用法，或直接运行脚本进入交互菜单。"
+            exit 1
+            ;;
+    esac
 
     check_root
 

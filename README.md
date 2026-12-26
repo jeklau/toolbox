@@ -59,3 +59,17 @@ Alpine 需要 OpenRC（最小化系统可先执行 `apk add openrc`），并用�
 开机通过 OpenRC 的 `modules`、`sysctl` boot 服务加载。
 `kmod-tcp-bbr` 的安装逻辑仅用于 OpenWrt。
 内核不支持、权限不足或校验失败时返回非零状态，不显示配置成功。
+
+### Realm：Alpine Linux
+
+`realm.sh` 支持 systemd Linux 和 Alpine Linux（OpenRC + musl），支持 `x86_64`、`aarch64` 和 `armv7l`（Alpine 自动选用 `musl` 构建）。
+以 root 用户先下载脚本，再运行；Alpine 未安装 Bash 时会自动通过 `apk` 安装，安装或升级 Realm 时也会自动补齐缺少的 `curl`、`ca-certificates`、`openrc` 等依赖。
+
+```sh
+wget -O realm.sh https://raw.githubusercontent.com/jeklau/toolbox/main/realm.sh
+sh realm.sh
+```
+
+运行 `sh realm.sh --help` 可查看简要说明。
+Alpine 下 OpenRC 服务脚本位于 `/etc/init.d/realm`，加入 `default` 运行级别，采用 `supervise-daemon` 托管（异常退出 3 秒后自动重启，30 秒内最多 5 次）并按当前系统硬限制自适应 `nofile` 上限，日志位于 `/var/log/realm.log`（卸载时一并清理）；配置文件仍保存在 `/etc/realm/config.toml`。
+Debian/Ubuntu/CentOS 等系统继续使用 systemd，原有依赖检测与提示行为保持不变。
